@@ -27,9 +27,16 @@ from .const import (
     CONST_URL_SERVICE_MOJ_TAURON,
     STORAGE_VERSION,
     STORAGE_KEY_PREFIX,
+    STORAGE_CACHE_KEY_PREFIX,
+    STORAGE_CACHE_VERSION,
+    CACHE_SAVE_DELAY,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def daily_cache_storage_key(config_entry_id: str, meter_id: str) -> str:
+    return f"{STORAGE_CACHE_KEY_PREFIX}_{config_entry_id}_{slugify(meter_id)}"
 
 
 class TauronAmiplusRawData:
@@ -129,6 +136,8 @@ class TauronAmiplusConnector:
         self._session: ClientSession | None = None
         self._cache = DailyDataCache(meter_id)
         self._hass = hass
+        self._config_entry_id = config_entry_id
+        self._cache_store: Store | None = None
         self._storage_key = f"{STORAGE_KEY_PREFIX}_{config_entry_id}" if config_entry_id is not None else None
 
     async def get_raw_data(self) -> TauronAmiplusRawData:
@@ -142,6 +151,7 @@ class TauronAmiplusConnector:
         else:
             data.generation = TauronAmiplusDataSet()
         self._cache.delete_older_than(min(consumption_max_cache, generation_max_cache))
+        self._schedule_cache_save()
         return data
 
     async def get_data_set(self, generation) -> Tuple[TauronAmiplusDataSet, datetime.datetime]:
@@ -292,6 +302,35 @@ class TauronAmiplusConnector:
 
     def clear_cache(self) -> None:
         self._cache.clear()
+        self._schedule_cache_save()
+
+    async def async_load_cache(self) -> None:
+        """Enable the persistent daily data cache and restore it from HA storage."""
+        if self._hass is None or self._config_entry_id is None:
+            return
+        self._cache_store = Store(
+            self._hass,
+            STORAGE_CACHE_VERSION,
+            daily_cache_storage_key(self._config_entry_id, self._meter_id),
+            private=True,
+            atomic_writes=True,
+        )
+        try:
+            stored = await self._cache_store.async_load()
+        except Exception as err:  # the cache is only an optimization, it must never break setup
+            _LOGGER.warning("[%s]: Failed to load daily data cache, starting empty: %s", self._meter_id, err)
+            return
+        self._cache.load(stored)
+
+    async def async_close_cache(self) -> None:
+        """Write pending cache changes now and stop persisting (config entry unload)."""
+        store, self._cache_store = self._cache_store, None
+        if store is not None:
+            await store.async_save(self._cache.to_dict())
+
+    def _schedule_cache_save(self) -> None:
+        if self._cache_store is not None:
+            self._cache_store.async_delay_save(self._cache.to_dict, CACHE_SAVE_DELAY)
 
     @staticmethod
     def _get_meters(text: str) -> list:
@@ -605,6 +644,33 @@ class DailyDataCache:
         )
         self._generation_data.clear()
         self._consumption_data.clear()
+
+    def to_dict(self) -> dict[str, dict[str, Any]]:
+        return {"consumption": self._consumption_data, "generation": self._generation_data}
+
+    def load(self, stored: Any) -> None:
+        if not isinstance(stored, dict):
+            return
+        for generation, key in ((False, "consumption"), (True, "generation")):
+            days = stored.get(key)
+            if not isinstance(days, dict):
+                continue
+            for date_str, value in days.items():
+                if not self._is_valid_day(value):
+                    continue
+                try:
+                    date = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+                except (TypeError, ValueError):
+                    continue
+                self.add_value(date, generation, value)
+        self.log(
+            f"Loaded cache: consumption - {len(self._consumption_data)}, generation - {len(self._generation_data)}"
+        )
+
+    @staticmethod
+    def _is_valid_day(value: Any) -> bool:
+        data = value.get("data") if isinstance(value, dict) else None
+        return isinstance(data, dict) and isinstance(data.get("allData"), list)
 
     @staticmethod
     def _format_date(date):
