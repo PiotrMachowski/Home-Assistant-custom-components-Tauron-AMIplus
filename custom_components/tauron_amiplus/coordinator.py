@@ -4,9 +4,10 @@ import logging
 
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .connector import TauronAmiplusConnector, TauronAmiplusRawData, TauronAmiplusTooManyLoginsError
+from .connector import (TauronAmiplusConnector, TauronAmiplusRawData, TauronAmiplusServiceUnavailableError,
+                        TauronAmiplusTooManyLoginsError)
 from .const import (DEFAULT_UPDATE_INTERVAL, DOMAIN, RETRY_INTERVAL_BASE)
 from .statistics import TauronAmiplusStatisticsUpdater
 
@@ -56,11 +57,14 @@ class TauronAmiplusUpdateCoordinator(DataUpdateCoordinator[TauronAmiplusRawData]
             self._failed_updates = 0
             self.update_interval = DEFAULT_UPDATE_INTERVAL
             raise
-        except Exception:
+        except Exception as err:
             self._failed_updates += 1
             retry = RETRY_INTERVAL_BASE * 2 ** min(self._failed_updates - 1, 6)
             self.update_interval = min(retry, DEFAULT_UPDATE_INTERVAL)
             self.log(f"Update failed {self._failed_updates} time(s) in a row, next attempt in {self.update_interval}")
+            if isinstance(err, TauronAmiplusServiceUnavailableError):
+                # Expected condition: HA logs UpdateFailed once, without a traceback.
+                raise UpdateFailed(str(err)) from err
             raise
         self._failed_updates = 0
         self.update_interval = DEFAULT_UPDATE_INTERVAL

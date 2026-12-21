@@ -47,6 +47,10 @@ class TauronAmiplusTooManyLoginsError(Exception):
     """eLicznik refused to log in because of too many login attempts."""
 
 
+class TauronAmiplusServiceUnavailableError(Exception):
+    """eLicznik answered with a server error, e.g. HTTP 503 during maintenance."""
+
+
 class TauronAmiplusRawData:
     def __init__(self):
         self.tariff = None
@@ -538,6 +542,9 @@ class TauronAmiplusConnector:
         if "Przekroczono maksymalną liczbę logowań." in response_text:
             self.log("Too many login attempts")
             raise TauronAmiplusTooManyLoginsError("Too many login attempts")
+        if response.status >= 500:
+            # e.g. 503 with a maintenance page: every further request of this update would fail the same way
+            raise TauronAmiplusServiceUnavailableError(f"eLicznik returned HTTP {response.status} for {url}")
         if response.status == 200 and response_text.startswith('{"success":true'):
             json_data = await response.json()
             self.log(f"RESPONSE JSON: {json_data}")
