@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from typing import Optional, Tuple, Any
 
-from aiohttp import ClientSession
+from aiohttp import ClientSession, ClientTimeout
 # from bs4 import BeautifulSoup
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -17,6 +17,7 @@ from .const import (
     CONST_DATE_FORMAT,
     CONST_MAX_LOOKUP_RANGE,
     CONST_REQUEST_HEADERS,
+    CONST_REQUEST_TIMEOUT,
     CONST_URL_ENERGY,
     CONST_URL_ENERGY_BUSINESS,
     CONST_URL_LOGIN,
@@ -34,9 +35,16 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# aiohttp default is total=300 s and HA does not override it; one hanging request must not stall the update.
+_REQUEST_TIMEOUT = ClientTimeout(total=CONST_REQUEST_TIMEOUT)
+
 
 def daily_cache_storage_key(config_entry_id: str, meter_id: str) -> str:
     return f"{STORAGE_CACHE_KEY_PREFIX}_{config_entry_id}_{slugify(meter_id)}"
+
+
+class TauronAmiplusTooManyLoginsError(Exception):
+    """eLicznik refused to log in because of too many login attempts."""
 
 
 class TauronAmiplusRawData:
@@ -224,7 +232,7 @@ class TauronAmiplusConnector:
 
         if "Przekroczono maksymalną liczbę logowań." in login_response_text:
             self.log("Too many login attempts")
-            raise Exception("Too many login attempts")
+            raise TauronAmiplusTooManyLoginsError("Too many login attempts")
         # If we're still on the Keycloak login page, credentials were rejected.
         if 'id="kc-form-login"' in login_response_text:
             self.log("Invalid credentials")
@@ -238,7 +246,7 @@ class TauronAmiplusConnector:
         return session, login_response_text
 
     async def try_restore_session(self, service: str) -> (bool, str | None, ClientSession):
-        session = async_create_clientsession(self._hass)
+        session = async_create_clientsession(self._hass, timeout=_REQUEST_TIMEOUT)
         if self._storage_key is None or self._hass is None:
             self.log("NO SESSION TO RESTORE ({service})")
             return False, None, session
@@ -262,7 +270,7 @@ class TauronAmiplusConnector:
             self.log(f"INVALID SESSION RESPONSE ({service})")
             self.log(response)
             await store.async_save({})
-            session_to_return = async_create_clientsession(self._hass)
+            session_to_return = async_create_clientsession(self._hass, timeout=_REQUEST_TIMEOUT)
         return success, response, session_to_return
 
     async def store_session(self, session: ClientSession, service: str) -> None:
@@ -514,7 +522,7 @@ class TauronAmiplusConnector:
         self.log(f"RESPONSE: {response_text}")
         if "Przekroczono maksymalną liczbę logowań." in response_text:
             self.log("Too many login attempts")
-            raise Exception("Too many login attempts")
+            raise TauronAmiplusTooManyLoginsError("Too many login attempts")
         if response.status == 200 and response_text.startswith('{"success":true'):
             json_data = await response.json()
             self.log(f"RESPONSE JSON: {json_data}")
