@@ -256,7 +256,7 @@ class TauronAmiplusConnector:
         if stored_data is None:
             return False, None, session
         cookies = {k: v for k, v in stored_data.get("cookies", {}).items() if k in ["PHPSESSID", "ASP.NET_SessionId"]}
-        self.log(f"COOKIES ({service}): {cookies}")
+        self.log(f"COOKIES ({service}): {sorted(cookies)}")  # names only: values are live session tokens
         session.cookie_jar.clear(lambda x: True)
         session.cookie_jar.update_cookies(cookies)
 
@@ -268,7 +268,7 @@ class TauronAmiplusConnector:
         else:
             self.log(f"FAILED TO RESTORE SESSION ({service})")
             self.log(f"INVALID SESSION RESPONSE ({service})")
-            self.log(response)
+            self.log(f"Response length: {len(response)} characters")
             await store.async_save({})
             session_to_return = async_create_clientsession(self._hass, timeout=_REQUEST_TIMEOUT)
         return success, response, session_to_return
@@ -280,7 +280,7 @@ class TauronAmiplusConnector:
         self.log(f"SAVING SESSION {self._storage_key}_{slugify(service)}")
         store = Store(self._hass, STORAGE_VERSION, f"{self._storage_key}_{slugify(service)}")
         cookies = {cookie.key: cookie.value for cookie in session.cookie_jar if cookie.key in ["PHPSESSID", "ASP.NET_SessionId"]}
-        self.log(f"SAVED COOKIES ({service}) {cookies}")
+        self.log(f"SAVED COOKIES ({service}) {sorted(cookies)}")  # names only: values are live session tokens
         await store.async_save({"cookies": cookies})
 
     async def validate_session(self, session: ClientSession, service: str) -> (bool, str):
@@ -535,7 +535,7 @@ class TauronAmiplusConnector:
     async def get_moj_tauron(self) -> list[MojTauronPaymentData]:
         session, response_text = await self.login_service(CONST_URL_LOGIN_MOJ_TAURON, CONST_URL_SERVICE_MOJ_TAURON)
         self.log("MÓJ TAURON")
-        self.log(response_text)
+        self.log(f"Response length: {len(response_text) if response_text is not None else 0} characters")
         if response_text is None:
             return []
         try:
