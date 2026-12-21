@@ -142,6 +142,7 @@ class TauronAmiplusConnector:
         self._show_configurable = show_configurable
         self._show_configurable_date = show_configurable_date
         self._session: ClientSession | None = None
+        self._sessions: dict[str, ClientSession] = {}
         self._cache = DailyDataCache(meter_id)
         self._hass = hass
         self._config_entry_id = config_entry_id
@@ -246,14 +247,16 @@ class TauronAmiplusConnector:
         return session, login_response_text
 
     async def try_restore_session(self, service: str) -> (bool, str | None, ClientSession):
-        session = async_create_clientsession(self._hass, timeout=_REQUEST_TIMEOUT)
+        session = self._get_session(service)
         if self._storage_key is None or self._hass is None:
             self.log("NO SESSION TO RESTORE ({service})")
+            session.cookie_jar.clear()
             return False, None, session
         self.log(f"RESTORING SESSION {self._storage_key}_{slugify(service)}")
         store = Store(self._hass, STORAGE_VERSION, f"{self._storage_key}_{slugify(service)}")
         stored_data = await store.async_load()
         if stored_data is None:
+            session.cookie_jar.clear()
             return False, None, session
         cookies = {k: v for k, v in stored_data.get("cookies", {}).items() if k in ["PHPSESSID", "ASP.NET_SessionId"]}
         self.log(f"COOKIES ({service}): {sorted(cookies)}")  # names only: values are live session tokens
@@ -270,8 +273,20 @@ class TauronAmiplusConnector:
             self.log(f"INVALID SESSION RESPONSE ({service})")
             self.log(f"Response length: {len(response)} characters")
             await store.async_save({})
-            session_to_return = async_create_clientsession(self._hass, timeout=_REQUEST_TIMEOUT)
+            session.cookie_jar.clear()
+            session_to_return = session
         return success, response, session_to_return
+
+    def _get_session(self, service: str) -> ClientSession:
+        """Return the HTTP session of a service, reused across logins.
+
+        A new session per login leaked one session and its cleanup callbacks on every update: HA forbids
+        closing sessions from async_create_clientsession and detaches them only on entry unload or HA stop.
+        A fresh login starts from an emptied cookie jar instead.
+        """
+        if service not in self._sessions:
+            self._sessions[service] = async_create_clientsession(self._hass, timeout=_REQUEST_TIMEOUT)
+        return self._sessions[service]
 
     async def store_session(self, session: ClientSession, service: str) -> None:
         if self._storage_key is None or self._hass is None:
