@@ -3,10 +3,12 @@ import datetime
 import logging
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
-from .connector import TauronAmiplusConnector, TauronAmiplusRawData
-from .const import (DEFAULT_UPDATE_INTERVAL, DOMAIN)
+from .connector import (TauronAmiplusConnector, TauronAmiplusRawData, TauronAmiplusServiceUnavailableError,
+                        TauronAmiplusTooManyLoginsError)
+from .const import (DEFAULT_UPDATE_INTERVAL, DOMAIN, RETRY_INTERVAL_BASE)
 from .statistics import TauronAmiplusStatisticsUpdater
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,6 +45,30 @@ class TauronAmiplusUpdateCoordinator(DataUpdateCoordinator[TauronAmiplusRawData]
         self.show_configurable = show_configurable
         self.show_configurable_date = show_configurable_date
         self.store_statistics = store_statistics
+        self._failed_updates = 0
+
+    async def _async_update_data(self) -> TauronAmiplusRawData:
+        try:
+            data = await super()._async_update_data()
+        except ConfigEntryAuthFailed:
+            raise
+        except TauronAmiplusTooManyLoginsError:
+            # Retrying sooner would only prolong the login lockout.
+            self._failed_updates = 0
+            self.update_interval = DEFAULT_UPDATE_INTERVAL
+            raise
+        except Exception as err:
+            self._failed_updates += 1
+            retry = RETRY_INTERVAL_BASE * 2 ** min(self._failed_updates - 1, 6)
+            self.update_interval = min(retry, DEFAULT_UPDATE_INTERVAL)
+            self.log(f"Update failed {self._failed_updates} time(s) in a row, next attempt in {self.update_interval}")
+            if isinstance(err, TauronAmiplusServiceUnavailableError):
+                # Expected condition: HA logs UpdateFailed once, without a traceback.
+                raise UpdateFailed(str(err)) from err
+            raise
+        self._failed_updates = 0
+        self.update_interval = DEFAULT_UPDATE_INTERVAL
+        return data
 
     async def update_method(self) -> TauronAmiplusRawData:
         self.log("Starting data update")
@@ -50,8 +76,12 @@ class TauronAmiplusUpdateCoordinator(DataUpdateCoordinator[TauronAmiplusRawData]
         self.log("Downloaded all data")
         if data is not None and self.store_statistics:
             self.log("Starting statistics update")
-            await self.generate_statistics(data)
-            self.log("Updated all statistics")
+            try:
+                await self.generate_statistics(data)
+            except Exception:  # a statistics failure must not discard freshly downloaded sensor data
+                _LOGGER.exception("[%s]: Failed to update statistics", self.meter_id)
+            else:
+                self.log("Updated all statistics")
         return data
 
     async def generate_statistics(self, data):

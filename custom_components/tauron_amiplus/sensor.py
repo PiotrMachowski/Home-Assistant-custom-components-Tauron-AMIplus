@@ -52,7 +52,9 @@ async def async_setup_platform(hass, config, async_add_entities, discovery_info=
     for variable in config[CONF_MONITORED_VARIABLES]:
         sensor_type_config = SENSOR_TYPES[variable]
         dev.append(TauronAmiplusSensor(coordinator, name, meter_id, variable, sensor_type_config["state_class"]))
-    async_add_entities(dev, True)
+    await coordinator.connector.async_load_cache()
+    async_add_entities(dev)
+    hass.async_create_background_task(coordinator.async_refresh(), f"{DOMAIN} initial refresh YAML {meter_id}")
 
 
 async def async_setup_entry(hass, entry: TauronAmiplusConfigEntry, async_add_entities):
@@ -99,7 +101,7 @@ async def async_setup_entry(hass, entry: TauronAmiplusConfigEntry, async_add_ent
             )
         )
 
-    async_add_entities(sensors, True)
+    async_add_entities(sensors)
 
 
 class TauronAmiplusSensor(SensorEntity, CoordinatorEntity):
@@ -158,6 +160,7 @@ class TauronAmiplusSensor(SensorEntity, CoordinatorEntity):
         data: TauronAmiplusRawData = self.coordinator.data
         self.log(f"DATA: {data}")
         if not self.available or data is None:
+            self.async_write_ha_state()  # otherwise a failed update keeps showing the last value
             return
         dataset = data.generation if self._generation else data.consumption
         self._tariff = data.tariff
@@ -241,15 +244,23 @@ class TauronAmiplusSensor(SensorEntity, CoordinatorEntity):
         zone_names = consumption_data_json["data"]["zonesName"]
         consumption_data = consumption_data_json["data"]["allData"]
         generation_data = generation_data_json["data"]["allData"]
-        if len(consumption_data) == 0 or len(generation_data) == 0:
+        # Pair hours by (Date, Hour), not by position: either side may lack hours without readings,
+        # and the daily data sets may even come from different days.
+        generation_by_hour = {(g["Date"], int(g["Hour"])): g for g in generation_data}
+        pairs = [
+            (c, generation_by_hour[(c["Date"], int(c["Hour"]))])
+            for c in consumption_data
+            if (c["Date"], int(c["Hour"])) in generation_by_hour
+        ]
+        if len(pairs) == 0:
             return 0, 0, 0, {}, ""
-        data_range = f"{consumption_data[0]['Date']} - {consumption_data[-1]['Date']}"
+        data_range = f"{pairs[0][0]['Date']} - {pairs[-1][0]['Date']}"
 
         sum_consumption = 0
         sum_generation = 0
         zones = {}
 
-        for consumption, generation in zip(consumption_data, generation_data):
+        for consumption, generation in pairs:
             value_consumption = float(consumption["EC"])
             value_generation = float(generation["EC"])
             zone = zone_names[consumption["Zone"]]

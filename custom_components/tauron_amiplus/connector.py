@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass
 from typing import Optional, Tuple, Any
 
-from aiohttp import ClientSession
+from aiohttp import ClientSession, ClientTimeout
 # from bs4 import BeautifulSoup
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
@@ -17,6 +17,7 @@ from .const import (
     CONST_DATE_FORMAT,
     CONST_MAX_LOOKUP_RANGE,
     CONST_REQUEST_HEADERS,
+    CONST_REQUEST_TIMEOUT,
     CONST_URL_ENERGY,
     CONST_URL_ENERGY_BUSINESS,
     CONST_URL_LOGIN,
@@ -27,9 +28,27 @@ from .const import (
     CONST_URL_SERVICE_MOJ_TAURON,
     STORAGE_VERSION,
     STORAGE_KEY_PREFIX,
+    STORAGE_CACHE_KEY_PREFIX,
+    STORAGE_CACHE_VERSION,
+    CACHE_SAVE_DELAY,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# aiohttp default is total=300 s and HA does not override it; one hanging request must not stall the update.
+_REQUEST_TIMEOUT = ClientTimeout(total=CONST_REQUEST_TIMEOUT)
+
+
+def daily_cache_storage_key(config_entry_id: str, meter_id: str) -> str:
+    return f"{STORAGE_CACHE_KEY_PREFIX}_{config_entry_id}_{slugify(meter_id)}"
+
+
+class TauronAmiplusTooManyLoginsError(Exception):
+    """eLicznik refused to log in because of too many login attempts."""
+
+
+class TauronAmiplusServiceUnavailableError(Exception):
+    """eLicznik answered with a server error, e.g. HTTP 503 during maintenance."""
 
 
 class TauronAmiplusRawData:
@@ -127,8 +146,11 @@ class TauronAmiplusConnector:
         self._show_configurable = show_configurable
         self._show_configurable_date = show_configurable_date
         self._session: ClientSession | None = None
+        self._sessions: dict[str, ClientSession] = {}
         self._cache = DailyDataCache(meter_id)
         self._hass = hass
+        self._config_entry_id = config_entry_id
+        self._cache_store: Store | None = None
         self._storage_key = f"{STORAGE_KEY_PREFIX}_{config_entry_id}" if config_entry_id is not None else None
 
     async def get_raw_data(self) -> TauronAmiplusRawData:
@@ -142,6 +164,7 @@ class TauronAmiplusConnector:
         else:
             data.generation = TauronAmiplusDataSet()
         self._cache.delete_older_than(min(consumption_max_cache, generation_max_cache))
+        self._schedule_cache_save()
         return data
 
     async def get_data_set(self, generation) -> Tuple[TauronAmiplusDataSet, datetime.datetime]:
@@ -166,7 +189,7 @@ class TauronAmiplusConnector:
             end = datetime.datetime.now()
             start = datetime.datetime.combine(self._show_configurable_date, end.time())
             dataset.json_configurable_hourly = await self.get_raw_values_daily_for_range(start, end, generation)
-            potential_max = end - datetime.timedelta(days=2)
+            potential_max = start - datetime.timedelta(days=2)
             if potential_max < cache_max:
                 cache_max = potential_max
         return dataset, cache_max
@@ -214,7 +237,7 @@ class TauronAmiplusConnector:
 
         if "Przekroczono maksymalną liczbę logowań." in login_response_text:
             self.log("Too many login attempts")
-            raise Exception("Too many login attempts")
+            raise TauronAmiplusTooManyLoginsError("Too many login attempts")
         # If we're still on the Keycloak login page, credentials were rejected.
         if 'id="kc-form-login"' in login_response_text:
             self.log("Invalid credentials")
@@ -228,17 +251,19 @@ class TauronAmiplusConnector:
         return session, login_response_text
 
     async def try_restore_session(self, service: str) -> (bool, str | None, ClientSession):
-        session = async_create_clientsession(self._hass)
+        session = self._get_session(service)
         if self._storage_key is None or self._hass is None:
             self.log("NO SESSION TO RESTORE ({service})")
+            session.cookie_jar.clear()
             return False, None, session
         self.log(f"RESTORING SESSION {self._storage_key}_{slugify(service)}")
         store = Store(self._hass, STORAGE_VERSION, f"{self._storage_key}_{slugify(service)}")
         stored_data = await store.async_load()
         if stored_data is None:
+            session.cookie_jar.clear()
             return False, None, session
         cookies = {k: v for k, v in stored_data.get("cookies", {}).items() if k in ["PHPSESSID", "ASP.NET_SessionId"]}
-        self.log(f"COOKIES ({service}): {cookies}")
+        self.log(f"COOKIES ({service}): {sorted(cookies)}")  # names only: values are live session tokens
         session.cookie_jar.clear(lambda x: True)
         session.cookie_jar.update_cookies(cookies)
 
@@ -250,10 +275,22 @@ class TauronAmiplusConnector:
         else:
             self.log(f"FAILED TO RESTORE SESSION ({service})")
             self.log(f"INVALID SESSION RESPONSE ({service})")
-            self.log(response)
+            self.log(f"Response length: {len(response)} characters")
             await store.async_save({})
-            session_to_return = async_create_clientsession(self._hass)
+            session.cookie_jar.clear()
+            session_to_return = session
         return success, response, session_to_return
+
+    def _get_session(self, service: str) -> ClientSession:
+        """Return the HTTP session of a service, reused across logins.
+
+        A new session per login leaked one session and its cleanup callbacks on every update: HA forbids
+        closing sessions from async_create_clientsession and detaches them only on entry unload or HA stop.
+        A fresh login starts from an emptied cookie jar instead.
+        """
+        if service not in self._sessions:
+            self._sessions[service] = async_create_clientsession(self._hass, timeout=_REQUEST_TIMEOUT)
+        return self._sessions[service]
 
     async def store_session(self, session: ClientSession, service: str) -> None:
         if self._storage_key is None or self._hass is None:
@@ -262,7 +299,7 @@ class TauronAmiplusConnector:
         self.log(f"SAVING SESSION {self._storage_key}_{slugify(service)}")
         store = Store(self._hass, STORAGE_VERSION, f"{self._storage_key}_{slugify(service)}")
         cookies = {cookie.key: cookie.value for cookie in session.cookie_jar if cookie.key in ["PHPSESSID", "ASP.NET_SessionId"]}
-        self.log(f"SAVED COOKIES ({service}) {cookies}")
+        self.log(f"SAVED COOKIES ({service}) {sorted(cookies)}")  # names only: values are live session tokens
         await store.async_save({"cookies": cookies})
 
     async def validate_session(self, session: ClientSession, service: str) -> (bool, str):
@@ -292,6 +329,35 @@ class TauronAmiplusConnector:
 
     def clear_cache(self) -> None:
         self._cache.clear()
+        self._schedule_cache_save()
+
+    async def async_load_cache(self) -> None:
+        """Enable the persistent daily data cache and restore it from HA storage."""
+        if self._hass is None or self._config_entry_id is None:
+            return
+        self._cache_store = Store(
+            self._hass,
+            STORAGE_CACHE_VERSION,
+            daily_cache_storage_key(self._config_entry_id, self._meter_id),
+            private=True,
+            atomic_writes=True,
+        )
+        try:
+            stored = await self._cache_store.async_load()
+        except Exception as err:  # the cache is only an optimization, it must never break setup
+            _LOGGER.warning("[%s]: Failed to load daily data cache, starting empty: %s", self._meter_id, err)
+            return
+        self._cache.load(stored)
+
+    async def async_close_cache(self) -> None:
+        """Write pending cache changes now and stop persisting (config entry unload)."""
+        store, self._cache_store = self._cache_store, None
+        if store is not None:
+            await store.async_save(self._cache.to_dict())
+
+    def _schedule_cache_save(self) -> None:
+        if self._cache_store is not None:
+            self._cache_store.async_delay_save(self._cache.to_dict, CACHE_SAVE_DELAY)
 
     @staticmethod
     def _get_meters(text: str) -> list:
@@ -475,7 +541,10 @@ class TauronAmiplusConnector:
         self.log(f"RESPONSE: {response_text}")
         if "Przekroczono maksymalną liczbę logowań." in response_text:
             self.log("Too many login attempts")
-            raise Exception("Too many login attempts")
+            raise TauronAmiplusTooManyLoginsError("Too many login attempts")
+        if response.status >= 500:
+            # e.g. 503 with a maintenance page: every further request of this update would fail the same way
+            raise TauronAmiplusServiceUnavailableError(f"eLicznik returned HTTP {response.status} for {url}")
         if response.status == 200 and response_text.startswith('{"success":true'):
             json_data = await response.json()
             self.log(f"RESPONSE JSON: {json_data}")
@@ -488,7 +557,7 @@ class TauronAmiplusConnector:
     async def get_moj_tauron(self) -> list[MojTauronPaymentData]:
         session, response_text = await self.login_service(CONST_URL_LOGIN_MOJ_TAURON, CONST_URL_SERVICE_MOJ_TAURON)
         self.log("MÓJ TAURON")
-        self.log(response_text)
+        self.log(f"Response length: {len(response_text) if response_text is not None else 0} characters")
         if response_text is None:
             return []
         try:
@@ -605,6 +674,33 @@ class DailyDataCache:
         )
         self._generation_data.clear()
         self._consumption_data.clear()
+
+    def to_dict(self) -> dict[str, dict[str, Any]]:
+        return {"consumption": self._consumption_data, "generation": self._generation_data}
+
+    def load(self, stored: Any) -> None:
+        if not isinstance(stored, dict):
+            return
+        for generation, key in ((False, "consumption"), (True, "generation")):
+            days = stored.get(key)
+            if not isinstance(days, dict):
+                continue
+            for date_str, value in days.items():
+                if not self._is_valid_day(value):
+                    continue
+                try:
+                    date = datetime.datetime.strptime(date_str, "%Y-%m-%d")
+                except (TypeError, ValueError):
+                    continue
+                self.add_value(date, generation, value)
+        self.log(
+            f"Loaded cache: consumption - {len(self._consumption_data)}, generation - {len(self._generation_data)}"
+        )
+
+    @staticmethod
+    def _is_valid_day(value: Any) -> bool:
+        data = value.get("data") if isinstance(value, dict) else None
+        return isinstance(data, dict) and isinstance(data.get("allData"), list)
 
     @staticmethod
     def _format_date(date):

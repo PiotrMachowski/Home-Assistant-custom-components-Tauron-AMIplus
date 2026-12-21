@@ -30,6 +30,7 @@ CONST_URL_ENERGY = f"{CONST_URL_SERVICE}/energia/api"
 CONST_URL_READINGS = f"{CONST_URL_SERVICE}/odczyty/api"
 CONST_URL_ENERGY_BUSINESS = f"{CONST_URL_SERVICE}/energia/wo/api"
 CONST_REQUEST_HEADERS = {"cache-control": "no-cache"}
+CONST_REQUEST_TIMEOUT = 60  # seconds, whole request including redirects and reading the body
 CONST_CONSUMPTION = "consumption"
 CONST_GENERATION = "generation"
 CONST_BALANCED = "balanced"
@@ -41,6 +42,9 @@ CONST_LAST_12_MONTHS = "last_12_months"
 CONST_CONFIGURABLE = "configurable"
 STORAGE_VERSION = 1
 STORAGE_KEY_PREFIX = f"{DOMAIN}_session_data"
+STORAGE_CACHE_VERSION = 1
+STORAGE_CACHE_KEY_PREFIX = f"{DOMAIN}_daily_cache"
+CACHE_SAVE_DELAY = 30  # seconds
 TYPE_BALANCED_DAILY = f"{CONST_BALANCED}_{CONST_DAILY}"
 TYPE_BALANCED_MONTHLY = f"{CONST_BALANCED}_{CONST_MONTHLY}"
 TYPE_BALANCED_YEARLY = f"{CONST_BALANCED}_{CONST_YEARLY}"
@@ -62,6 +66,7 @@ TYPE_AMOUNT = "moj_tauron"
 TYPE_AMOUNT_PAYMENT = f"{TYPE_AMOUNT}_PAYMENT"
 
 DEFAULT_UPDATE_INTERVAL = timedelta(hours=8, minutes=30)
+RETRY_INTERVAL_BASE = timedelta(minutes=15)  # first retry after a failed update, doubled on each next failure
 SENSOR_TYPES_YAML = {
     TYPE_CONSUMPTION_READING: {
         "name": "Current consumption reading",

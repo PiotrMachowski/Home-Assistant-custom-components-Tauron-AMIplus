@@ -8,13 +8,16 @@ from homeassistant.components.sensor import PLATFORM_SCHEMA
 from homeassistant.config_entries import SOURCE_IMPORT
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers.storage import Store
 from homeassistant.util.dt import DATE_STR_FORMAT, parse_date
 
 from .const import (
     CONF_METER_ID, CONF_METER_NAME, CONF_SHOW_12_MONTHS, CONF_SHOW_BALANCED, CONF_SHOW_BALANCED_YEAR,
     CONF_SHOW_CONFIGURABLE, CONF_SHOW_CONFIGURABLE_DATE, CONF_SHOW_GENERATION, CONF_STORE_STATISTICS, CONF_TARIFF,
     DOMAIN, PLATFORMS,
+    STORAGE_CACHE_VERSION,
 )
+from .connector import daily_cache_storage_key
 from .coordinator import TauronAmiplusUpdateCoordinator
 from .services import register_all_services
 from .typing_helpers import TauronAmiplusRuntimeData, TauronAmiplusConfigEntry
@@ -89,20 +92,34 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: TauronAmiplusConf
     await hass.config_entries.async_forward_entry_setups(config_entry, PLATFORMS)
     config_entry.async_on_unload(config_entry.add_update_listener(async_reload_entry))
     register_all_services(hass)
-    await tauron_amiplus_update_coordinator.async_request_refresh()
+    await tauron_amiplus_update_coordinator.connector.async_load_cache()
+    # Fetch in background: downloading from eLicznik takes minutes and must not block HA startup.
+    config_entry.async_create_background_task(
+        hass,
+        tauron_amiplus_update_coordinator.async_refresh(),
+        f"{DOMAIN} initial refresh {config_entry.entry_id}",
+    )
     return True
 
 
 async def async_unload_entry(hass, config_entry) -> bool:
     """Unload a config entry."""
-    await hass.config_entries.async_unload_platforms(config_entry, PLATFORMS)
-    return True
+    unload_ok = await hass.config_entries.async_unload_platforms(config_entry, PLATFORMS)
+    if unload_ok:
+        await config_entry.runtime_data.coordinator.connector.async_close_cache()
+    return unload_ok
+
+
+async def async_remove_entry(hass: HomeAssistant, config_entry: TauronAmiplusConfigEntry) -> None:
+    """Remove the persistent daily data cache of a deleted config entry."""
+    await Store(
+        hass, STORAGE_CACHE_VERSION, daily_cache_storage_key(config_entry.entry_id, config_entry.data[CONF_METER_ID])
+    ).async_remove()
 
 
 async def async_reload_entry(hass, entry) -> None:
     """Reload config entry."""
-    await async_unload_entry(hass, entry)
-    await async_setup_entry(hass, entry)
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_migrate_entry(hass, config_entry: TauronAmiplusConfigEntry) -> bool:
