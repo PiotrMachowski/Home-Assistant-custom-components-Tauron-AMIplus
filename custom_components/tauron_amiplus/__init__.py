@@ -104,9 +104,10 @@ async def async_setup_entry(hass: HomeAssistant, config_entry: TauronAmiplusConf
 
 async def async_unload_entry(hass, config_entry) -> bool:
     """Unload a config entry."""
-    await hass.config_entries.async_unload_platforms(config_entry, PLATFORMS)
-    await config_entry.runtime_data.coordinator.connector.async_close_cache()
-    return True
+    unload_ok = await hass.config_entries.async_unload_platforms(config_entry, PLATFORMS)
+    if unload_ok:
+        await config_entry.runtime_data.coordinator.connector.async_close_cache()
+    return unload_ok
 
 
 async def async_remove_entry(hass: HomeAssistant, config_entry: TauronAmiplusConfigEntry) -> None:
@@ -118,8 +119,7 @@ async def async_remove_entry(hass: HomeAssistant, config_entry: TauronAmiplusCon
 
 async def async_reload_entry(hass, entry) -> None:
     """Reload config entry."""
-    await async_unload_entry(hass, entry)
-    await async_setup_entry(hass, entry)
+    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_migrate_entry(hass, config_entry: TauronAmiplusConfigEntry) -> bool:
