@@ -72,8 +72,12 @@ class TauronAmiplusUpdateCoordinator(DataUpdateCoordinator[TauronAmiplusRawData]
         self.log("Downloaded all data")
         if data is not None and self.store_statistics:
             self.log("Starting statistics update")
-            await self.generate_statistics(data)
-            self.log("Updated all statistics")
+            try:
+                await self.generate_statistics(data)
+            except Exception:  # a statistics failure must not discard freshly downloaded sensor data
+                _LOGGER.exception("[%s]: Failed to update statistics", self.meter_id)
+            else:
+                self.log("Updated all statistics")
         return data
 
     async def generate_statistics(self, data):

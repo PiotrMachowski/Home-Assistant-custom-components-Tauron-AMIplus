@@ -80,8 +80,11 @@ class TauronAmiplusStatisticsUpdater:
             raw_data[f"{CONST_BALANCED}_{CONST_GENERATION}"] = balanced_generation
 
         for s, v in all_stat_ids.items():
-            if v["last_stats_end"] is not None:
+            if v["last_stats_end"] is not None and len(raw_data[v["data_source"]]) > 0:
                 stat = await self.get_stats(raw_data[v["data_source"]], s)
+                if s not in stat or len(stat[s]) == 0:
+                    # Nothing stored since the first downloaded hour: continue after the last stored hour.
+                    stat = await self.get_last_stats(s)
                 v["sum"] = stat[s][0]["sum"]
                 start = stat[s][0]["start"]
                 if isinstance(start, float):
@@ -162,15 +165,16 @@ class TauronAmiplusStatisticsUpdater:
         return (as_utc(now) - last_stats_end).days < 30
 
     @staticmethod
-    def prepare_balanced_raw_data(raw_data) -> (dict, dict):
-        consumption_data = raw_data[CONST_CONSUMPTION]
-        generation_data = raw_data[CONST_GENERATION]
-        if len(consumption_data) != len(generation_data):
-            return {}, {}
+    def prepare_balanced_raw_data(raw_data) -> tuple[list, list]:
+        # Pair hours by (Date, Hour), not by position: either side may lack hours without readings.
+        generation_by_hour = {(g["Date"], int(g["Hour"])): g for g in raw_data[CONST_GENERATION]}
         balanced_consumption = []
         balanced_generation = []
 
-        for consumption, generation in zip(consumption_data, generation_data):
+        for consumption in raw_data[CONST_CONSUMPTION]:
+            generation = generation_by_hour.get((consumption["Date"], int(consumption["Hour"])))
+            if generation is None:
+                continue
             value_consumption = float(consumption["EC"])
             value_generation = float(generation["EC"])
             balance = value_consumption - value_generation
@@ -232,6 +236,9 @@ class TauronAmiplusStatisticsUpdater:
                 "sum": current_sum
             }
             statistic_data.append(stats)
+        if len(statistic_data) == 0:
+            self.log(f"No new entries for statistic: {statistic_id}")
+            return
         async_add_external_statistics(self.hass, metadata, statistic_data)
         self.log(f"Updated {len(statistic_data)} entries for statistic: {statistic_id} ")
 
