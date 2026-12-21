@@ -176,7 +176,7 @@ class TauronAmiplusConnector:
             end = datetime.datetime.now()
             start = datetime.datetime.combine(self._show_configurable_date, end.time())
             dataset.json_configurable_hourly = await self.get_raw_values_daily_for_range(start, end, generation)
-            potential_max = end - datetime.timedelta(days=2)
+            potential_max = start - datetime.timedelta(days=2)
             if potential_max < cache_max:
                 cache_max = potential_max
         return dataset, cache_max
